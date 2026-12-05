@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 import winreg
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import wraps
 from pathlib import Path
 from typing import Callable, ClassVar, Concatenate
@@ -628,24 +628,156 @@ def close_window(hwnd: int):
     win32gui.PostMessage(hwnd, WM_CLOSE, 0, 0)
 
 
-def set_active_window(hwnd: int):
+def _wait_for_foreground(hwnd: int, timeout: float = 0.1, interval: float = 0.02) -> bool:
+    """短暂轮询确认目标窗口是否已正式成为前台窗口（兼容异步激活窗口）"""
+    if win32gui.GetForegroundWindow() == hwnd:
+        return True
+
+    elapsed = 0.0
+    while elapsed < timeout:
+        sleep_smart(interval)
+        elapsed += interval
+        if win32gui.GetForegroundWindow() == hwnd:
+            return True
+    return False
+
+
+def _try_set_foreground_direct(hwnd: int) -> bool:
+    """第 1 级：直接调用 SetForegroundWindow"""
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        return False
+    return _wait_for_foreground(hwnd, timeout=0.04)
+
+
+def _try_set_foreground_attach_thread(hwnd: int) -> bool:
+    """第 2 级：通过 AttachThreadInput 绕过前台锁"""
+    curr_tid = win32api.GetCurrentThreadId()
+    fg_hwnd = win32gui.GetForegroundWindow()
+    fg_tid = get_window_thread_id(fg_hwnd) if fg_hwnd else None
+    target_tid = get_window_thread_id(hwnd)
+
+    attached_fg = False
+    attached_target = False
+    try:
+        if fg_tid and fg_tid != curr_tid:
+            try:
+                win32process.AttachThreadInput(curr_tid, fg_tid, True)
+                attached_fg = True
+            except Exception:
+                pass
+
+        if target_tid and target_tid != curr_tid and target_tid != fg_tid:
+            try:
+                win32process.AttachThreadInput(curr_tid, target_tid, True)
+                attached_target = True
+            except Exception:
+                pass
+
+        try:
+            win32gui.BringWindowToTop(hwnd)
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            return False
+    finally:
+        if attached_target and target_tid:
+            with suppress(Exception):
+                win32process.AttachThreadInput(curr_tid, target_tid, False)
+        if attached_fg and fg_tid:
+            with suppress(Exception):
+                win32process.AttachThreadInput(curr_tid, fg_tid, False)
+
+    return _wait_for_foreground(hwnd, timeout=0.06)
+
+
+def _try_set_foreground_alt_key(hwnd: int) -> bool:
+    """第 3 级：模拟 Alt 键释放前台锁后再激活"""
+    alt_pressed = False
+    try:
+        win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+        alt_pressed = True
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        return False
+    finally:
+        if alt_pressed:
+            with suppress(Exception):
+                win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+    return _wait_for_foreground(hwnd, timeout=0.06)
+
+
+def _try_set_foreground_topmost_pulse(hwnd: int) -> bool:
+    """第 4 级：短暂置顶刷新 Z 序后配合 Alt+SetForegroundWindow"""
+    try:
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        was_topmost = bool(ex_style & win32con.WS_EX_TOPMOST)
+
+        flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+        win32gui.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+        if not was_topmost:
+            win32gui.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+    except Exception:
+        return False
+
+    return _try_set_foreground_direct(hwnd) or _try_set_foreground_alt_key(hwnd)
+
+
+def set_active_window(hwnd: int) -> bool:
     """
-    将传入的窗口句柄从最小化还原并激活。传入的句柄无效则不做任何事。
+    将传入的窗口句柄从最小化还原并激活到前台。传入的句柄无效则返回 False。
+
+    优先直接调用 SetForegroundWindow；若受 Windows 前台锁定机制拦截，
+    依次尝试 AttachThreadInput、模拟 Alt 键、Z 序刷新等方式解除限制。
 
     :param hwnd: 窗口句柄 (整数)
-    :raises ``Exception``: 激活窗口失败
+    :return:
+        - True: 窗口已成功处于前台活动状态
+        - False: 传入的句柄无效
+    :raises ``Exception``: 窗口存在但激活到前台失败
     """
     if not is_window_handler_exist(hwnd):
-        return
+        return False
 
     try:
-        # 如果最小化，从最小化中恢复
+        # 1. 如果最小化，从最小化中恢复并等待还原完成
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, SW_RESTORE)
-            sleep_smart(0.2)  # 等待窗口恢复
-        # 如果不是活动窗口，将其激活
-        if hwnd != win32gui.GetForegroundWindow():
-            win32gui.SetForegroundWindow(hwnd)
+            waited = 0.0
+            while win32gui.IsIconic(hwnd) and waited < 0.5:
+                sleep_smart(0.03)
+                waited += 0.03
+
+        # 2. 若已经是当前前台窗口，直接返回成功
+        if win32gui.GetForegroundWindow() == hwnd:
+            return True
+
+        # 3. 依次尝试各级激活策略
+        if _try_set_foreground_direct(hwnd):
+            return True
+
+        logger.debug(f"直接激活窗口 {hwnd} 失败，尝试通过 AttachThreadInput 解除前台锁。")
+        if _try_set_foreground_attach_thread(hwnd):
+            return True
+
+        logger.debug(f"AttachThreadInput 激活窗口 {hwnd} 失败，尝试通过模拟 Alt 键解除前台锁。")
+        if _try_set_foreground_alt_key(hwnd):
+            return True
+
+        logger.debug(f"模拟 Alt 键激活窗口 {hwnd} 失败，尝试刷新窗口 Z 序。")
+        if _try_set_foreground_topmost_pulse(hwnd):
+            return True
+
+        # 全部失败，收集当前阻挡的前台窗口信息辅助排查
+        fg_hwnd = win32gui.GetForegroundWindow()
+        fg_title = get_window_title(fg_hwnd) if fg_hwnd else None
+        raise RuntimeError(
+            f"所有激活策略均未生效，当前前台窗口仍为 hwnd={fg_hwnd} ({fg_title!r})，"
+            "可能是前台进程权限更高(UAC 隔离)或处于全屏独占状态。"
+        )
     except Exception as e:
         raise Exception(f"激活窗口 {hwnd} 时出错: {e}") from e
 
