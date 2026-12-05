@@ -761,14 +761,14 @@ def get_system_proxy() -> str | None:
     # 因此先将其从环境变量中移除, 获取系统代理后再还原
     node_env_proxy = os.environ.pop("NODE_USE_ENV_PROXY", None)
     try:
-        sysyem_proxy = getproxies()
+        system_proxy = getproxies()
     finally:
         if node_env_proxy is not None:
             os.environ["NODE_USE_ENV_PROXY"] = node_env_proxy
 
     # 由于 http 代理总能自动代理 dns, 因此优先使用 http 代理
-    http_proxy = sysyem_proxy.get("http", None)
-    socks_proxy = sysyem_proxy.get("socks", None)
+    http_proxy = system_proxy.get("http", None)
+    socks_proxy = system_proxy.get("socks", None)
     if http_proxy:
         return http_proxy
     elif socks_proxy:
