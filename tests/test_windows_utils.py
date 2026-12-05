@@ -12,7 +12,7 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import psutil
 import pytest
@@ -571,30 +571,71 @@ class TestCloseAndWindowState:
     def test_set_active_window_invalid(self, win32gui):
         win32gui.IsWindow.return_value = 0
 
-        set_active_window(42)
+        assert set_active_window(42) is False
 
         win32gui.ShowWindow.assert_not_called()
         win32gui.SetForegroundWindow.assert_not_called()
 
-    def test_set_active_window_restores_and_focuses(self, win32gui, monkeypatch: pytest.MonkeyPatch):
-        win32gui.IsIconic.return_value = True
-        win32gui.GetForegroundWindow.return_value = 1
+    def test_set_active_window_restores_minimized_and_focuses(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        # 第一次进入 IsIconic 为真；还原后轮询一次仍为真（等待绘制）；随后变为假
+        win32gui.IsIconic.side_effect = [True, True, False]
+        # 还原后先不是前台窗口，直接 SetForegroundWindow 后成为前台
+        win32gui.GetForegroundWindow.side_effect = [1, 42]
         sleep = MagicMock()
         monkeypatch.setattr(windows_utils, "sleep_smart", sleep)
 
-        set_active_window(42)
+        assert set_active_window(42) is True
 
         win32gui.ShowWindow.assert_called_once_with(42, windows_utils.SW_RESTORE)
-        sleep.assert_called_once_with(0.2)
+        sleep.assert_called_once_with(0.03)
         win32gui.SetForegroundWindow.assert_called_once_with(42)
 
     def test_set_active_window_skips_foreground_when_already_active(self, win32gui):
         win32gui.IsIconic.return_value = False
         win32gui.GetForegroundWindow.return_value = 42
 
-        set_active_window(42)
+        assert set_active_window(42) is True
 
         win32gui.SetForegroundWindow.assert_not_called()
+
+    def test_set_active_window_falls_back_in_order(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.IsIconic.return_value = False
+        win32gui.GetForegroundWindow.return_value = 1
+        direct = MagicMock(return_value=False)
+        attach = MagicMock(return_value=False)
+        alt_key = MagicMock(return_value=True)
+        topmost = MagicMock(return_value=False)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_direct", direct)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_attach_thread", attach)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_alt_key", alt_key)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_topmost_pulse", topmost)
+
+        assert set_active_window(42) is True
+
+        direct.assert_called_once_with(42)
+        attach.assert_called_once_with(42)
+        alt_key.assert_called_once_with(42)
+        topmost.assert_not_called()
+
+    def test_set_active_window_raises_when_all_strategies_fail(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.IsIconic.return_value = False
+        win32gui.GetForegroundWindow.return_value = 1
+        direct = MagicMock(return_value=False)
+        attach = MagicMock(return_value=False)
+        alt_key = MagicMock(return_value=False)
+        topmost = MagicMock(return_value=False)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_direct", direct)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_attach_thread", attach)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_alt_key", alt_key)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_topmost_pulse", topmost)
+
+        with pytest.raises(Exception, match="所有激活策略均未生效"):
+            set_active_window(42)
+
+        direct.assert_called_once_with(42)
+        attach.assert_called_once_with(42)
+        alt_key.assert_called_once_with(42)
+        topmost.assert_called_once_with(42)
 
     def test_set_active_window_wraps_error(self, win32gui):
         win32gui.IsIconic.side_effect = OSError("窗口消失")
@@ -694,6 +735,188 @@ class TestCloseAndWindowState:
 
         with pytest.raises(Exception, match="取消置顶窗口"):
             unset_top_window(42)
+
+
+class TestSetForegroundHelpers:
+    """``set_active_window`` 使用的多级前台激活辅助函数。"""
+
+    def test_wait_for_foreground_immediate(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.GetForegroundWindow.return_value = 42
+        sleep = MagicMock()
+        monkeypatch.setattr(windows_utils, "sleep_smart", sleep)
+
+        assert windows_utils._wait_for_foreground(42) is True
+
+        sleep.assert_not_called()
+
+    def test_wait_for_foreground_polls_until_ready(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.GetForegroundWindow.side_effect = [1, 1, 42]
+        sleep = MagicMock()
+        monkeypatch.setattr(windows_utils, "sleep_smart", sleep)
+
+        assert windows_utils._wait_for_foreground(42) is True
+
+        assert sleep.call_args_list == [call(0.02), call(0.02)]
+
+    def test_wait_for_foreground_times_out(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.GetForegroundWindow.return_value = 1
+        sleep = MagicMock()
+        monkeypatch.setattr(windows_utils, "sleep_smart", sleep)
+
+        assert windows_utils._wait_for_foreground(42) is False
+
+        assert sleep.call_count == 5  # 默认 timeout=0.1 / interval=0.02
+
+    def test_direct_success(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        wait = MagicMock(return_value=True)
+        monkeypatch.setattr(windows_utils, "_wait_for_foreground", wait)
+
+        assert windows_utils._try_set_foreground_direct(42) is True
+
+        win32gui.SetForegroundWindow.assert_called_once_with(42)
+        wait.assert_called_once_with(42, timeout=0.04)
+
+    def test_direct_api_failure_returns_false(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.SetForegroundWindow.side_effect = OSError("前台锁")
+        wait = MagicMock(return_value=True)
+        monkeypatch.setattr(windows_utils, "_wait_for_foreground", wait)
+
+        assert windows_utils._try_set_foreground_direct(42) is False
+
+        wait.assert_not_called()
+
+    def test_attach_thread_input_success(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        tid_map = {100: 10, 42: 20}
+        monkeypatch.setattr(windows_utils, "get_window_thread_id", lambda hwnd: tid_map.get(hwnd))
+        monkeypatch.setattr(windows_utils, "_wait_for_foreground", MagicMock(return_value=True))
+        win32gui.GetForegroundWindow.return_value = 100
+
+        with patch("windows_utils.win32api") as mock_api, patch("windows_utils.win32process") as mock_process:
+            mock_api.GetCurrentThreadId.return_value = 5
+
+            assert windows_utils._try_set_foreground_attach_thread(42) is True
+
+            assert mock_process.AttachThreadInput.call_args_list == [
+                call(5, 10, True),  # 附加当前线程与前台线程
+                call(5, 20, True),  # 附加当前线程与目标线程
+                call(5, 20, False),  # 解除目标线程
+                call(5, 10, False),  # 解除前台线程
+            ]
+
+        win32gui.BringWindowToTop.assert_called_once_with(42)
+        win32gui.ShowWindow.assert_called_once_with(42, windows_utils.win32con.SW_SHOW)
+        win32gui.SetForegroundWindow.assert_called_once_with(42)
+
+    def test_attach_thread_input_failure_still_detaches(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        tid_map = {100: 10, 42: 20}
+        monkeypatch.setattr(windows_utils, "get_window_thread_id", lambda hwnd: tid_map.get(hwnd))
+        win32gui.GetForegroundWindow.return_value = 100
+        win32gui.SetForegroundWindow.side_effect = OSError("前台锁")
+
+        with patch("windows_utils.win32api") as mock_api, patch("windows_utils.win32process") as mock_process:
+            mock_api.GetCurrentThreadId.return_value = 5
+
+            assert windows_utils._try_set_foreground_attach_thread(42) is False
+
+            assert call(5, 20, False) in mock_process.AttachThreadInput.call_args_list
+            assert call(5, 10, False) in mock_process.AttachThreadInput.call_args_list
+
+    def test_attach_thread_input_without_foreground_window(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(windows_utils, "get_window_thread_id", lambda hwnd: 20)
+        monkeypatch.setattr(windows_utils, "_wait_for_foreground", MagicMock(return_value=True))
+        win32gui.GetForegroundWindow.return_value = 0
+
+        with patch("windows_utils.win32api") as mock_api, patch("windows_utils.win32process") as mock_process:
+            mock_api.GetCurrentThreadId.return_value = 5
+
+            assert windows_utils._try_set_foreground_attach_thread(42) is True
+
+            assert mock_process.AttachThreadInput.call_args_list == [
+                call(5, 20, True),
+                call(5, 20, False),
+            ]
+
+    def test_alt_key_success_releases_key(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(windows_utils, "_wait_for_foreground", MagicMock(return_value=True))
+
+        with patch("windows_utils.win32api") as mock_api:
+            assert windows_utils._try_set_foreground_alt_key(42) is True
+
+            assert mock_api.keybd_event.call_args_list == [
+                call(windows_utils.win32con.VK_MENU, 0, 0, 0),
+                call(windows_utils.win32con.VK_MENU, 0, windows_utils.win32con.KEYEVENTF_KEYUP, 0),
+            ]
+
+        win32gui.BringWindowToTop.assert_called_once_with(42)
+        win32gui.SetForegroundWindow.assert_called_once_with(42)
+
+    def test_alt_key_failure_still_releases_key(self, win32gui):
+        win32gui.SetForegroundWindow.side_effect = OSError("前台锁")
+
+        with patch("windows_utils.win32api") as mock_api:
+            assert windows_utils._try_set_foreground_alt_key(42) is False
+
+            mock_api.keybd_event.assert_any_call(
+                windows_utils.win32con.VK_MENU, 0, windows_utils.win32con.KEYEVENTF_KEYUP, 0
+            )
+
+    def test_alt_key_press_failure_skips_keyup(self, win32gui):
+        with patch("windows_utils.win32api") as mock_api:
+            mock_api.keybd_event.side_effect = OSError("无法模拟按键")
+
+            assert windows_utils._try_set_foreground_alt_key(42) is False
+
+        assert mock_api.keybd_event.call_count == 1
+        win32gui.SetForegroundWindow.assert_not_called()
+
+    def test_topmost_pulse_restores_z_order(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        flags = (
+            windows_utils.win32con.SWP_NOMOVE
+            | windows_utils.win32con.SWP_NOSIZE
+            | windows_utils.win32con.SWP_SHOWWINDOW
+        )
+        win32gui.GetWindowLong.return_value = 0
+        direct = MagicMock(return_value=True)
+        alt_key = MagicMock()
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_direct", direct)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_alt_key", alt_key)
+
+        assert windows_utils._try_set_foreground_topmost_pulse(42) is True
+
+        assert win32gui.SetWindowPos.call_args_list == [
+            call(42, windows_utils.HWND_TOPMOST, 0, 0, 0, 0, flags),
+            call(42, windows_utils.HWND_NOTOPMOST, 0, 0, 0, 0, flags),
+        ]
+        direct.assert_called_once_with(42)
+        alt_key.assert_not_called()
+
+    def test_topmost_pulse_keeps_existing_topmost(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.GetWindowLong.return_value = windows_utils.win32con.WS_EX_TOPMOST
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_direct", MagicMock(return_value=True))
+
+        assert windows_utils._try_set_foreground_topmost_pulse(42) is True
+
+        assert win32gui.SetWindowPos.call_count == 1
+        assert win32gui.SetWindowPos.call_args.args[1] == windows_utils.HWND_TOPMOST
+
+    def test_topmost_pulse_falls_back_to_alt_key(self, win32gui, monkeypatch: pytest.MonkeyPatch):
+        win32gui.GetWindowLong.return_value = 0
+        direct = MagicMock(return_value=False)
+        alt_key = MagicMock(return_value=True)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_direct", direct)
+        monkeypatch.setattr(windows_utils, "_try_set_foreground_alt_key", alt_key)
+
+        assert windows_utils._try_set_foreground_topmost_pulse(42) is True
+
+        direct.assert_called_once_with(42)
+        alt_key.assert_called_once_with(42)
+
+    def test_topmost_pulse_api_failure_returns_false(self, win32gui):
+        win32gui.GetWindowLong.side_effect = OSError("窗口已销毁")
+
+        assert windows_utils._try_set_foreground_topmost_pulse(42) is False
+
+        win32gui.SetWindowPos.assert_not_called()
 
 
 class TestPathAndProxyHelpers:
@@ -845,6 +1068,18 @@ class TestClipboardScopeBackupRestore:
             assert mock_clipboard.OpenClipboard.call_count == 3
             mock_clipboard.CloseClipboard.assert_not_called()
 
+    def test_backup_clears_stale_state(self):
+        with patch("windows_utils.win32clipboard") as mock_clipboard:
+            mock_clipboard.EnumClipboardFormats.return_value = 0
+            scope = ClipboardScope()
+            scope.backup_data = {99: "上一次的旧数据"}
+            scope.backup_success = True
+
+            scope._backup()
+
+        assert scope.backup_data == {}
+        assert scope.backup_success is True
+
     def test_restore_noop_without_backup(self):
         with patch("windows_utils.win32clipboard") as mock_clipboard:
             scope = ClipboardScope()
@@ -853,6 +1088,19 @@ class TestClipboardScopeBackupRestore:
 
         mock_clipboard.EmptyClipboard.assert_not_called()
         mock_clipboard.SetClipboardData.assert_not_called()
+
+    def test_restore_clears_clipboard_when_backup_was_empty(self):
+        """备份成功但没有可还原的格式时，仍应清空剪贴板里残留的临时内容。"""
+        with patch("windows_utils.win32clipboard") as mock_clipboard:
+            scope = ClipboardScope()
+            scope.backup_success = True
+            scope.backup_data = {}
+
+            scope._restore()
+
+        mock_clipboard.EmptyClipboard.assert_called_once()
+        mock_clipboard.SetClipboardData.assert_not_called()
+        mock_clipboard.CloseClipboard.assert_called_once()
 
     def test_restore_writes_back_all_formats(self):
         with patch("windows_utils.win32clipboard") as mock_clipboard:
