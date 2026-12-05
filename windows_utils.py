@@ -124,6 +124,9 @@ class ClipboardScope:
     @_clipboard_guard
     def _backup(self):
         """枚举并读取所有格式的剪贴板数据"""
+        self.backup_data.clear()
+        self.backup_success = False
+
         # 枚举第一个格式
         fmt = win32clipboard.EnumClipboardFormats(0)
         while fmt != 0:
@@ -150,7 +153,7 @@ class ClipboardScope:
     @_clipboard_guard
     def _restore(self):
         """将备份的数据写回剪贴板"""
-        if not self.backup_success or not self.backup_data:
+        if not self.backup_success:
             return
 
         # 还原前必须清空
