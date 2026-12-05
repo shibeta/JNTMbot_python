@@ -7,9 +7,11 @@ import uiautomation as auto
 
 from app_lifecycle import sleep_smart as sleep
 from logger import get_logger
-from windows_utils import ClipboardScope
+from windows_utils import ClipboardScope, get_process_name, is_window_handler_exist, set_active_window
 
 logger = get_logger(__name__)
+
+STEAM_PROCESS_NAMES = {"steam.exe", "steamwebhelper.exe"}
 
 
 class SteamAutomation:
@@ -66,14 +68,14 @@ class SteamAutomation:
                     foreground_window_changed = original_window_handle != current_window_handle
 
                     # 切换回发送消息前激活的控件
-                    if (
-                        foreground_window_changed
-                        and original_focused_control is not None
-                        and original_focused_control.Exists()
-                    ):
+                    if foreground_window_changed and is_window_handler_exist(original_window_handle):
                         # 某些控件（如桌面）可能无法被SetFocus
                         with suppress(Exception):
-                            original_focused_control.SetFocus()
+                            # 激活发送消息前的活动窗口
+                            set_active_window(original_window_handle)
+                            # 激活发送消息前的活动空间
+                            if original_focused_control is not None and original_focused_control.Exists(0, 0):
+                                original_focused_control.SetFocus()
 
         return wrapper
 
@@ -91,6 +93,10 @@ class SteamAutomation:
             control.SetFocus()
 
             if not control.HasKeyboardFocus:
+                if auto.GetForegroundWindow() != control.NativeWindowHandle:
+                    logger.warning("目标窗口不在前台，放弃设置键盘焦点以防止误操作。")
+                    return False
+
                 logger.info("设置键盘焦点失败，将模拟点击以激活控件。")
                 SteamAutomation._click_control_seamlessly(control)
 
@@ -147,7 +153,7 @@ class SteamAutomation:
         if self.last_steam_chat_window_control is not None:
             try:
                 if (
-                    self.last_steam_chat_window_control.Exists()
+                    self.last_steam_chat_window_control.Exists(0, 0)
                     and self.window_title_substring in self.last_steam_chat_window_control.Name
                 ):
                     logger.debug("Steam 聊天窗口缓存有效，使用缓存的窗口控件。")
@@ -156,17 +162,26 @@ class SteamAutomation:
                 # Control.Exists() 有时候会报错
                 pass
 
-        # 重新搜索聊天窗口
-        if self.last_steam_chat_window_control is None:
-            logger.debug("尚未缓存 Steam 聊天窗口，将无效化缓存的发送按钮控件，并重新查找窗口控件。")
-        else:
-            logger.debug("Steam 聊天窗口缓存无效，将无效化缓存的发送按钮控件，并重新查找窗口控件。")
-
+        # 重新搜索聊天窗口，首先令发送按钮缓存过期
         self.last_send_button_control = None
-        chat_window = auto.WindowControl(searchDepth=1, SubName=self.window_title_substring)
 
-        if not chat_window.Exists():
-            raise Exception(f"未找到标题包含 '{self.window_title_substring}' 的窗口")
+        # 遍历顶层窗口，同时校验标题与所属进程，避免匹配到浏览器/编辑器等同名窗口
+        chat_window = None
+        for win in auto.GetRootControl().GetChildren():
+            try:
+                if win.ControlType != auto.ControlType.WindowControl:
+                    continue
+                if self.window_title_substring not in win.Name:
+                    continue
+                proc_name = get_process_name(win.ProcessId)
+                if proc_name and proc_name.lower() in STEAM_PROCESS_NAMES:
+                    chat_window = auto.WindowControl(element=win.Element)
+                    break
+            except Exception:
+                continue
+
+        if chat_window is None or not chat_window.Exists(0, 0):
+            raise Exception(f"未找到标题包含 '{self.window_title_substring}' 的 Steam 窗口")
 
         # 缓存 Steam 聊天窗口空间
         self.last_steam_chat_window_control = chat_window
@@ -181,14 +196,17 @@ class SteamAutomation:
         :raises ``Exception``: 未找到辅助定位文本输入框用的发送按钮, 或未找到文本输入框
         """
         # 处理窗口以准备查找元素
-        steam_chat_window.SwitchToThisWindow()  # 从最小化恢复，否则查找元素会出错
-        sleep(0.5)  # 等待窗口绘制
+        hwnd = steam_chat_window.NativeWindowHandle
+        if not hwnd or not set_active_window(hwnd):
+            raise Exception("Steam 聊天窗口句柄无效，无法激活窗口")
 
         # 文本输入框没有特征，基于发送按钮辅助定位文本输入框
         # 检查是否有缓存发送按钮控件
         if self.last_send_button_control is not None:
             try:
-                cache_valid = self.last_send_button_control.Exists() and self.last_send_button_control.Name == "发送"
+                cache_valid = (
+                    self.last_send_button_control.Exists(0, 0) and self.last_send_button_control.Name == "发送"
+                )
             except Exception:
                 # Control.Exists() 有时候会报错
                 cache_valid = False
@@ -205,7 +223,7 @@ class SteamAutomation:
                 logger.debug("发送按钮缓存无效，将重新查找发送按钮控件。")
 
             send_button = steam_chat_window.ButtonControl(Name="发送")
-            if send_button is None or not send_button.Exists():
+            if send_button is None or not send_button.Exists(2, 0.2):
                 raise Exception("未找到辅助定位文本输入框用的发送按钮")
 
             # 缓存发送按钮控件
@@ -213,7 +231,7 @@ class SteamAutomation:
 
         # 文本输入框是发送按钮的上一个控件
         input_field = send_button.GetPreviousSiblingControl()
-        if input_field is None or not input_field.Exists():
+        if input_field is None or not input_field.Exists(0, 0):
             raise Exception("未找到文本输入框")
 
         return input_field
@@ -255,7 +273,10 @@ class SteamAutomation:
         sleep(0.05)
 
         # 按下回车以发送消息
+        if not self._set_keyboard_focus(input_field):
+            raise Exception("发送回车前文本输入框失去焦点")
         self._set_keyboard_focus(input_field)
+
         input_field.SendKeys("{Enter}", charMode=True)
         # 多按一次
         input_field.SendKeys("{Enter}", charMode=True)
