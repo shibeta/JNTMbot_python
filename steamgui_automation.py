@@ -275,7 +275,6 @@ class SteamAutomation:
         # 按下回车以发送消息
         if not self._set_keyboard_focus(input_field):
             raise Exception("发送回车前文本输入框失去焦点")
-        self._set_keyboard_focus(input_field)
 
         input_field.SendKeys("{Enter}", charMode=True)
         # 多按一次
