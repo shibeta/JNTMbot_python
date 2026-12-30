@@ -29,7 +29,7 @@
         "steam-user": "^5.3.0"
     },
     "devDependencies": {
-        "@yao-pkg/pkg": "^6.24.0"
+        "@yao-pkg/pkg": "^6.27.0"
     },
     "overrides": {
         "adm-zip": "^0.6.1",
